@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 KST = timezone(timedelta(hours=9))
-USER_AGENT = "TrialRadarBot/1.0 (+https://harulab-workshop.github.io/; buulkyungkids@gmail.com)"
+USER_AGENT = "TrialRadarBot/1.0 (+https://harulab-workshop.github.io/; buulkyung.kids@gmail.com)"
 
 ROOT = Path(__file__).resolve().parent
 OUT_PATH = ROOT / "data" / "trials.json"

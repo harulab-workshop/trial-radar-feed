@@ -15,7 +15,7 @@
 - **요청 예절**: 동시 요청 없이 순서대로, 요청 사이 1.5초 대기(`TRIAL_RADAR_DELAY`로 조정 가능). 하루 1회 실행.
 - **우회 없음**: 403/429/타임아웃이면 재시도·UA 위장·프록시 없이 그 소스만 건너뛰고 `sources[].status`에 `failed`로 남겨요.
 - **마감 지난 항목 제외**: 수집 시점에 마감이 지난 항목은 저장하지 않아요.
-- **User-Agent**: `TrialRadarBot/1.0 (+https://harulab-workshop.github.io/; buulkyungkids@gmail.com)`
+- **User-Agent**: `TrialRadarBot/1.0 (+https://harulab-workshop.github.io/; buulkyung.kids@gmail.com)`
 - **로그인·계정 데이터 없음**: 쿠키·회원 정보·신청 인원 같은 개인 데이터는 쓰지 않아요.
 - **수익화 전 재검토**: 체험뷰(약관 제10조g), 레뷰(제9조e), 리뷰노트(운영정책 제6조), 포블로그 등은 광고·수익화를 붙이기 전에 각 약관/제휴를 다시 확인해야 해요.
 
