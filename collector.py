@@ -39,6 +39,9 @@ OUT_PATH = ROOT / "data" / "trials.json"
 REQUEST_DELAY = float(os.environ.get("TRIAL_RADAR_DELAY", "1.5"))
 REQUEST_TIMEOUT = float(os.environ.get("TRIAL_RADAR_TIMEOUT", "25"))
 CHVU_MAX_PAGES = int(os.environ.get("TRIAL_RADAR_CHVU_PAGES", "3"))
+KEYPLAT_MAX_PAGES = int(os.environ.get("TRIAL_RADAR_KEYPLAT_PAGES", "2"))
+ASSAVIEW_MAX_PAGES = int(os.environ.get("TRIAL_RADAR_ASSAVIEW_PAGES", "2"))
+OHMYBLOG_MAX_PAGES = int(os.environ.get("TRIAL_RADAR_OHMYBLOG_PAGES", "3"))
 
 SOURCE_NAMES = {
     "chvu": "체험뷰",
@@ -46,6 +49,9 @@ SOURCE_NAMES = {
     "ringble": "링블",
     "odiya": "어디야 체험단",
     "bom": "봄",
+    "keyplat": "키플랫",
+    "assaview": "아싸뷰",
+    "ohmyblog": "오마이블로그",
 }
 
 # ── 지역 정규화 ─────────────────────────────────────────────
@@ -73,6 +79,29 @@ SIDO_ALIASES = {
 
 # 광주광역시 5개 자치구 (전남광주 통합 표기에서 광주/전남을 가르는 데 쓴다)
 GWANGJU_DISTRICTS = {"동구", "서구", "남구", "북구", "광산구"}
+
+# 광역 명칭(충청·전라·경상)을 시·군 이름으로 시·도를 가르는 보조 표
+CHUNGBUK_CITIES = {"청주", "충주", "제천", "단양", "음성", "진천", "괴산", "증평", "보은", "옥천", "영동"}
+CHUNGNAM_CITIES = {
+    "천안", "아산", "서산", "논산", "당진", "공주", "보령", "계룡", "금산", "부여", "서천", "청양",
+    "홍성", "예산", "태안",
+}
+JEONBUK_CITIES = {
+    "전주", "익산", "군산", "정읍", "남원", "김제", "완주", "진안", "무주", "장수", "임실", "순창",
+    "고창", "부안",
+}
+JEONNAM_CITIES = {
+    "목포", "여수", "순천", "나주", "광양", "담양", "곡성", "구례", "고흥", "보성", "화순", "장흥",
+    "강진", "해남", "영암", "무안", "함평", "영광", "장성", "완도", "진도", "신안",
+}
+GYEONGBUK_CITIES = {
+    "포항", "경주", "구미", "안동", "김천", "영주", "영천", "상주", "문경", "경산", "칠곡", "의성",
+    "청송", "영양", "영덕", "청도", "고령", "성주", "예천", "봉화", "울진", "울릉",
+}
+GYEONGNAM_CITIES = {
+    "창원", "김해", "진주", "양산", "통영", "거제", "사천", "밀양", "함안", "창녕", "의령", "하동",
+    "남해", "산청", "함양", "거창", "합천",
+}
 
 # 시·군 이름만 적힌 경우를 시·도로 옮기는 보조 표
 CITY_TO_SIDO = {
@@ -109,6 +138,30 @@ def normalize_region(raw_sido: str | None = None, district: str | None = None) -
         return s
     if s in SIDO_ALIASES:
         return SIDO_ALIASES[s]
+
+    # "충청/금산", "전라/전주", "(경상)" 같은 광역 표기 — 시·군이 있으면 그걸로 가른다.
+    if s in ("충청", "충청도"):
+        d = (district or "").strip()
+        if d in CHUNGBUK_CITIES:
+            return "충북"
+        if d in CHUNGNAM_CITIES:
+            return "충남"
+        return "전국"
+    if s in ("전라", "전라도"):
+        d = (district or "").strip()
+        if d in JEONBUK_CITIES:
+            return "전북"
+        if d in JEONNAM_CITIES:
+            return "전남"
+        return "전국"
+    if s in ("경상", "경상도"):
+        d = (district or "").strip()
+        if d in GYEONGBUK_CITIES:
+            return "경북"
+        if d in GYEONGNAM_CITIES:
+            return "경남"
+        return "전국"
+
     for sido in SIDO:
         if s.startswith(sido):
             return sido
@@ -232,6 +285,10 @@ def parse_dday_text(text: str | None, now: datetime) -> str | None:
     if m:
         d = now.astimezone(KST) + timedelta(hours=int(m.group(1)))
         return d.replace(microsecond=0).isoformat()
+    m = re.search(r"D-?DAY(\d+)", compact.upper())
+    if m:
+        d = today + timedelta(days=int(m.group(1)))
+        return f"{d.isoformat()}T23:59:59+09:00"
     m = re.search(r"D-(\d+)", compact.upper())
     if m:
         d = today + timedelta(days=int(m.group(1)))
@@ -255,10 +312,95 @@ def infer_type_from_text(text: str) -> str:
         return "reporter"
     if "구매형" in text or "구매평" in text or "페이백" in text:
         return "purchase"
-    if "배송형" in text or "[배송]" in text or "배달" in text:
+    if "배송형" in text or "[배송]" in text or "배달" in text or "제품체험" in text:
         return "delivery"
     return "visit"
 
+
+# ── 공통 메타데이터 도우미 (v2.0) ─────────────────────────
+
+def to_int(value) -> int | None:
+    """숫자·'1,234' 같은 문자열을 정수로. 비었으면 None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    digits = re.sub(r"[^\d]", "", str(value))
+    return int(digits) if digits else None
+
+
+def competition_rate(applicants: int | None, recruit_count: int | None) -> float | None:
+    """신청/모집 비율 (소수 둘째 자리까지). 모집이 0이거나 없으면 None."""
+    if applicants is None or recruit_count is None or recruit_count <= 0:
+        return None
+    return round(applicants / recruit_count, 2)
+
+
+CHANNEL_WORDS: list[tuple[str, tuple[str, ...]]] = [
+    ("blog", ("blog", "블로그")),
+    ("instagram", ("instagram", "insta", "인스타그램", "인스타")),
+    ("reels", ("reels", "릴스")),
+    ("clip", ("clip", "클립")),
+    ("youtube", ("youtube", "유튜브")),
+    ("shorts", ("shorts", "쇼츠")),
+    ("tiktok", ("tiktok", "틱톡")),
+    ("shop", ("shop", "쇼핑몰")),
+]
+CHANNEL_ORDER = [key for key, _ in CHANNEL_WORDS]
+
+
+def normalize_channels(values) -> list[str]:
+    """채널 표기(한국어·영문·클래스명·'+' 조합)를 공통 토큰 배열로 맞춘다."""
+    found: set[str] = set()
+    if isinstance(values, str):
+        values = [values]
+    for value in values or []:
+        text = str(value or "").lower().replace("_", " ")
+        if not text:
+            continue
+        for key, words in CHANNEL_WORDS:
+            if any(word in text for word in words):
+                found.add(key)
+    return [key for key in CHANNEL_ORDER if key in found]
+
+
+def reward_with_point(reward: str, point: int | None) -> str:
+    """제공내역 한 줄 뒤에 포인트가 있으면 덧붙인다(이미 같은 숫자가 적혀 있으면 그대로)."""
+    reward = (reward or "").strip()
+    if not point:
+        return truncate(reward, 120)
+    compact = reward.replace(",", "").replace(" ", "")
+    if str(point) in compact:
+        return truncate(reward, 120)
+    suffix = f"+{point:,}P"
+    if not reward:
+        return suffix
+    return truncate(f"{reward} · {suffix}", 120)
+
+
+def activity_from_type(type_key: str) -> str:
+    return {"visit": "visit", "delivery": "delivery", "reporter": "report"}.get(type_key, "other")
+
+
+def apply_common_fields(
+    item: dict,
+    *,
+    applicants: int | None = None,
+    recruit_count: int | None = None,
+    reward_text: str = "",
+    reward_point: int | None = None,
+    channel: list[str] | None = None,
+    activity_type: str | None = None,
+) -> dict:
+    """v2.0 공통 필드를 채운다. 모르는 값은 지어내지 않고 null/빈 배열로 둔다."""
+    item["applicants"] = applicants
+    item["recruitCount"] = recruit_count
+    item["competitionRate"] = competition_rate(applicants, recruit_count)
+    item["rewardText"] = truncate(reward_text or item.get("offer", ""), 120)
+    item["rewardPoint"] = reward_point if reward_point else None
+    item["channel"] = normalize_channels(channel or [])
+    item["activityType"] = activity_type or activity_from_type(item.get("type", ""))
+    return item
 
 # ── 소스 1: 체험뷰 (공개 JSON 목록 API) ─────────────────────
 # robots.txt: Disallow /campaign/  → 상세 페이지는 요청 금지. 목록 API(/v2/campaigns)만 쓴다.
@@ -344,20 +486,38 @@ def collect_chvu(now: datetime, stats: dict) -> list[dict]:
                     if looks_like_region and not district and "/" in bracket:
                         district = bracket.split("/", 1)[1].strip()
 
+            subtitle = truncate(first_line(row.get("subtitle")), 90)
+            reward_point = to_int(row.get("rewardPoint"))
+            channel_values = [row.get("channel") or ""]
+            if str(row.get("contentType") or "").strip().lower() == "short-form":
+                channel_values.append("reels")
+            activity_type = {
+                "visit": "visit", "delivery": "delivery", "report": "report",
+            }.get(activity, "other")
+
+            item = {
+                "id": f"chvu-{campaign_id}",
+                "source": "chvu",
+                "sourceName": SOURCE_NAMES["chvu"],
+                "type": type_key,
+                "region": region,
+                "district": district,
+                "title": truncate(display_title, 80),
+                "offer": subtitle,
+                "closeAt": close_at,
+                "closePrecision": "exact",
+                "url": CHVU_DETAIL_URL.format(campaign_id=campaign_id),
+            }
             items.append(
-                {
-                    "id": f"chvu-{campaign_id}",
-                    "source": "chvu",
-                    "sourceName": SOURCE_NAMES["chvu"],
-                    "type": type_key,
-                    "region": region,
-                    "district": district,
-                    "title": truncate(display_title, 80),
-                    "offer": truncate(first_line(row.get("subtitle")), 90),
-                    "closeAt": close_at,
-                    "closePrecision": "exact",
-                    "url": CHVU_DETAIL_URL.format(campaign_id=campaign_id),
-                }
+                apply_common_fields(
+                    item,
+                    applicants=to_int(row.get("currentApplicants")),
+                    recruit_count=to_int(row.get("reviewerLimit")),
+                    reward_text=reward_with_point(subtitle, reward_point),
+                    reward_point=reward_point,
+                    channel=channel_values,
+                    activity_type=activity_type,
+                )
             )
         if len(rows) < 100:
             break
@@ -388,7 +548,10 @@ def collect_dinnerqueen(now: datetime, stats: dict) -> list[dict]:
     robots_allows(DQ_ROBOTS, DQ_LIST_URL)
     body = http_get(DQ_LIST_URL)
     stats["requests"] += 1
+    return parse_dinnerqueen(body, now, stats)
 
+
+def parse_dinnerqueen(body: str, now: datetime, stats: dict) -> list[dict]:
     cards = re.split(r'<div class="qz-dq-card campaign', body)[1:]
     items: list[dict] = []
     for card in cards:
@@ -443,20 +606,49 @@ def collect_dinnerqueen(now: datetime, stats: dict) -> list[dict]:
         offer_raw = offer_match.group(1) if offer_match else ""
         offer = truncate(clean_text(offer_raw.split("\n")[0]), 90)
 
+        # 카드 하단 "신청 4 / 1" — 신청 인원 / 모집 인원
+        applicants = recruit_count = None
+        apply_match = re.search(r"apply_badge[\s\S]{0,300}?신청\s*(\d+)[\s\S]{0,120}?>\s*(\d+)\s*<", card)
+        if apply_match:
+            applicants = to_int(apply_match.group(1))
+            recruit_count = to_int(apply_match.group(2))
+
+        # "+50,000P 적립" 포인트 배지
+        reward_point = None
+        point_match = re.search(
+            r"point_badge[\s\S]{0,900}?\+\s*([\d,]+)\s*<[\s\S]{0,80}?>\s*P\s*<", card
+        )
+        if point_match:
+            reward_point = to_int(point_match.group(1))
+
+        channel_values = []
+        if "릴스" in tags:
+            channel_values.append("instagram reels")
+        if "클립" in tags:
+            channel_values.append("clip")
+
+        item = {
+            "id": f"dinnerqueen-{taste_id}",
+            "source": "dinnerqueen",
+            "sourceName": SOURCE_NAMES["dinnerqueen"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(stripped, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "day",
+            "url": DQ_ORIGIN + href,
+        }
         items.append(
-            {
-                "id": f"dinnerqueen-{taste_id}",
-                "source": "dinnerqueen",
-                "sourceName": SOURCE_NAMES["dinnerqueen"],
-                "type": type_key,
-                "region": region,
-                "district": district,
-                "title": truncate(stripped, 80),
-                "offer": offer,
-                "closeAt": close_at,
-                "closePrecision": "day",
-                "url": DQ_ORIGIN + href,
-            }
+            apply_common_fields(
+                item,
+                applicants=applicants,
+                recruit_count=recruit_count,
+                reward_text=reward_with_point(offer, reward_point),
+                reward_point=reward_point,
+                channel=channel_values,
+            )
         )
     return items
 
@@ -499,7 +691,10 @@ def collect_ringble(now: datetime, stats: dict) -> list[dict]:
     robots_allows(RINGBLE_ROBOTS, RINGBLE_LIST_URL)
     page = http_get(RINGBLE_LIST_URL)
     stats["requests"] += 1
+    return parse_ringble(page, now, stats)
 
+
+def parse_ringble(page: str, now: datetime, stats: dict) -> list[dict]:
     flight = _decode_next_f_chunks(page)
     starts = list(re.finditer(r'\{"href":"/campaign/(\d+)","className":"rn-k"', flight))
     seen: set[str] = set()
@@ -517,6 +712,7 @@ def collect_ringble(now: datetime, stats: dict) -> list[dict]:
         kind_match = re.search(r'"className":"rn-kind","children":"([^"]*)"', segment)
         due_match = re.search(r'"className":"rn-due","children":"([^"]*)"', segment)
         offer_match = re.search(r'"className":"rn-o","children":"((?:[^"\\]|\\.)*)"', segment)
+        media_match = re.search(r'"className":"rn-media[^"]*","children":"([^"]*)"', segment)
         if not title_match or not due_match:
             stats["invalid"] += 1
             continue
@@ -557,20 +753,48 @@ def collect_ringble(now: datetime, stats: dict) -> list[dict]:
 
         offer = truncate(clean_text(_json_string(offer_match.group(1))) if offer_match else "", 90)
 
+        # rn-got: ["신청 ",["$","b",null,{"children":"4"}]," / ","10","명"]
+        applicants = recruit_count = None
+        got_match = re.search(r'"className":"rn-got","children":\[(.*?)"명"', segment)
+        if got_match:
+            numbers = re.findall(r'"(\d+)"', got_match.group(1))
+            if numbers:
+                applicants = to_int(numbers[0])
+            if len(numbers) > 1:
+                recruit_count = to_int(numbers[1])
+
+        # rn-pt: 링블포인트 1,000P
+        reward_point = None
+        point_match = re.search(
+            r'"title":"링블포인트","children":\[\[[\s\S]{0,200}?"children":"P"\}\],"([\d,]+)","P"\]',
+            segment,
+        )
+        if point_match:
+            reward_point = to_int(point_match.group(1))
+
+        media = media_match.group(1) if media_match else ""
+        item = {
+            "id": f"ringble-{campaign_id}",
+            "source": "ringble",
+            "sourceName": SOURCE_NAMES["ringble"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(title, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "day",
+            "url": f"{RINGBLE_ORIGIN}/campaign/{campaign_id}",
+        }
         items.append(
-            {
-                "id": f"ringble-{campaign_id}",
-                "source": "ringble",
-                "sourceName": SOURCE_NAMES["ringble"],
-                "type": type_key,
-                "region": region,
-                "district": district,
-                "title": truncate(title, 80),
-                "offer": offer,
-                "closeAt": close_at,
-                "closePrecision": "day",
-                "url": f"{RINGBLE_ORIGIN}/campaign/{campaign_id}",
-            }
+            apply_common_fields(
+                item,
+                applicants=applicants,
+                recruit_count=recruit_count,
+                reward_text=reward_with_point(offer, reward_point),
+                reward_point=reward_point,
+                channel=[media] if media else [],
+            )
         )
     return items
 
@@ -667,20 +891,464 @@ def collect_odiya(now: datetime, stats: dict) -> list[dict]:
         number_m = re.search(r"number=(\d+)", link)
         source_id = number_m.group(1) if number_m else link
 
+        item = {
+            "id": f"odiya-{source_id}",
+            "source": "odiya",
+            "sourceName": SOURCE_NAMES["odiya"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(title, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "day",
+            "url": link,
+        }
+        items.append(apply_common_fields(item, reward_text=offer))
+    return items
+
+
+# ── 소스 5: 키플랫 (SSR 목록 70건/페이지, ?page=) ──────────
+# robots.txt: /admin/ 외 허용
+
+KEYPLAT_ROBOTS = "https://www.keyplat.net/robots.txt"
+KEYPLAT_LIST_URL = "https://www.keyplat.net/review_campaign_list.php"
+KEYPLAT_ORIGIN = "https://www.keyplat.net"
+KEYPLAT_SNS_TO_CHANNEL = {
+    "blog": "blog",
+    "instagram": "instagram",
+    "instagram_reels": "instagram reels",
+    "clip": "clip",
+    "youtube": "youtube",
+    "youtube_shorts": "youtube shorts",
+    "tiktok": "tiktok",
+    "shop": "shop",
+}
+KEYPLAT_KIND_TO_TYPE = {
+    "방문형": "visit", "방문": "visit",
+    "배송형": "delivery", "배송": "delivery",
+    "기자단": "reporter",
+    "구매형": "purchase", "구매평": "purchase",
+}
+
+
+def parse_bracket_region(raw_title: str) -> tuple[str, str, str, str]:
+    """'[경기/여주]여강 칼국수' → (region, district, rest, bracket).
+    괄호가 지역이 아니면 region='전국', rest=원문 그대로."""
+    match = re.match(r"^\s*\[([^\]]+)\]\s*(.*)$", raw_title)
+    if not match:
+        return "전국", "", raw_title, ""
+    bracket, rest = match.group(1).strip(), match.group(2).strip()
+    parts = re.split(r"[/\s·|]+", bracket)
+    first = parts[0] if parts else ""
+    looks_like_region = (
+        bracket == "전국"
+        or first in SIDO
+        or first in SIDO_ALIASES
+        or first in CITY_TO_SIDO
+        or first.startswith("전남광주")
+        or first in ("충청", "충청도", "전라", "전라도", "경상", "경상도")
+    )
+    if not looks_like_region:
+        return "전국", "", raw_title, bracket
+    district = parts[1].strip() if len(parts) > 1 else ""
+    region = normalize_region("전국" if bracket == "전국" else first, district)
+    return region, district, (rest or raw_title), bracket
+
+
+def collect_keyplat(now: datetime, stats: dict) -> list[dict]:
+    robots_allows(KEYPLAT_ROBOTS, KEYPLAT_LIST_URL)
+    items: list[dict] = []
+    for page in range(1, KEYPLAT_MAX_PAGES + 1):
+        url = KEYPLAT_LIST_URL if page == 1 else f"{KEYPLAT_LIST_URL}?page={page}"
+        try:
+            body = http_get(url)
+        except FetchError as error:
+            stats["requests"] += 1
+            if page == 1:
+                raise
+            stats["note"] = f"{page}페이지 건너뜀({error})"
+            break
+        stats["requests"] += 1
+        page_items = parse_keyplat(body, now, stats)
+        items.extend(page_items)
+        if len(page_items) == 0:
+            break
+    return items
+
+
+def parse_keyplat(body: str, now: datetime, stats: dict) -> list[dict]:
+    cards = re.findall(r'<li>\s*<div class="box">(.*?)</li>', body, re.S)
+    items: list[dict] = []
+    for card in cards:
+        # JS 템플릿 조각(<% ... %>)은 건너뛴다.
+        if "<%" in card or "soldout" in card:
+            continue
+        link = re.search(r"review_campaign\.php\?cp_id=(\d+)", card)
+        if not link:
+            continue
+        stats["parsed"] += 1
+        cp_id = link.group(1)
+
+        name_m = re.search(r'class="it_name">(.*?)</span>', card, re.S)
+        raw_title = clean_text(name_m.group(1)) if name_m else ""
+        if not raw_title:
+            stats["invalid"] += 1
+            continue
+
+        dday_m = re.search(r'class="txt_num dday">([^<]*)<', card)
+        close_at = parse_dday_text(dday_m.group(1) if dday_m else "", now)
+        if not close_at:
+            stats["invalid"] += 1
+            continue
+        if is_expired(close_at, now):
+            stats["expired"] += 1
+            continue
+
+        desc_m = re.search(r'class="it_description">(.*?)</span>', card, re.S)
+        offer = truncate(clean_text(desc_m.group(1)) if desc_m else "", 90)
+
+        applicants = recruit_count = None
+        got_m = re.search(r"신청\s*<b[^>]*>(\d+)</b>\s*/\s*모집\s*<b[^>]*>(\d+)</b>", card, re.S)
+        if got_m:
+            applicants = to_int(got_m.group(1))
+            recruit_count = to_int(got_m.group(2))
+
+        reward_point = None
+        point_m = re.search(r"point_box[^>]*>\s*\+\s*([\d,]+)\s*P", card)
+        if point_m:
+            reward_point = to_int(point_m.group(1))
+
+        kind_m = re.search(r'class="option2">(.*?)</div>', card, re.S)
+        kind = ""
+        if kind_m:
+            spans = [clean_text(s) for s in re.findall(r"<span[^>]*>(.*?)</span>", kind_m.group(1), re.S)]
+            for candidate in spans:
+                if candidate in KEYPLAT_KIND_TO_TYPE or any(w in candidate for w in ("방문", "배송", "기자단", "구매")):
+                    kind = candidate
+                    break
+
+        sns = re.findall(r'<span class="sns ([^"]+)">([^<]*)</span>', card)
+        channel_values = [KEYPLAT_SNS_TO_CHANNEL.get(cls.strip(), cls) for cls, _ in sns]
+
+        region, district, title, bracket = parse_bracket_region(raw_title)
+        if region == "전국" and bracket in ("기자단", "배송형", "방문형", "구매형"):
+            title = re.sub(r"^\s*\[[^\]]*\]\s*", "", raw_title).strip() or raw_title
+
+        type_key = KEYPLAT_KIND_TO_TYPE.get(kind)
+        if type_key is None:
+            type_key = infer_type_from_text(f"{kind} {title}")
+
+        item = {
+            "id": f"keyplat-{cp_id}",
+            "source": "keyplat",
+            "sourceName": SOURCE_NAMES["keyplat"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(title, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "day",
+            "url": f"{KEYPLAT_ORIGIN}/review_campaign.php?cp_id={cp_id}",
+        }
         items.append(
-            {
-                "id": f"odiya-{source_id}",
-                "source": "odiya",
-                "sourceName": SOURCE_NAMES["odiya"],
-                "type": type_key,
-                "region": region,
-                "district": district,
-                "title": truncate(title, 80),
-                "offer": offer,
-                "closeAt": close_at,
-                "closePrecision": "day",
-                "url": link,
-            }
+            apply_common_fields(
+                item,
+                applicants=applicants,
+                recruit_count=recruit_count,
+                reward_text=reward_with_point(offer, reward_point),
+                reward_point=reward_point,
+                channel=channel_values,
+            )
+        )
+    return items
+
+
+# ── 소스 6: 아싸뷰 (SSR 목록 20건/페이지, ?page=) ──────────
+# robots.txt: 전면 Allow
+
+ASSAVIEW_ROBOTS = "https://assaview.co.kr/robots.txt"
+ASSAVIEW_LIST_URL = "https://assaview.co.kr/campaign_list.php"
+ASSAVIEW_ORIGIN = "https://assaview.co.kr"
+ASSAVIEW_ICON_TO_CHANNEL = {
+    "blog_icon": "blog",
+    "insta_icon": "instagram",
+    "reels_icon": "instagram reels",
+    "shop_icon": "shop",
+}
+ASSAVIEW_KIND_TO_TYPE = {
+    "방문형": "visit", "배송형": "delivery", "기자단": "reporter", "구매형": "purchase",
+}
+
+
+def collect_assaview(now: datetime, stats: dict) -> list[dict]:
+    robots_allows(ASSAVIEW_ROBOTS, ASSAVIEW_LIST_URL)
+    items: list[dict] = []
+    for page in range(1, ASSAVIEW_MAX_PAGES + 1):
+        url = ASSAVIEW_LIST_URL if page == 1 else f"{ASSAVIEW_LIST_URL}?page={page}"
+        try:
+            body = http_get(url)
+        except FetchError as error:
+            stats["requests"] += 1
+            if page == 1:
+                raise
+            stats["note"] = f"{page}페이지 건너뜀({error})"
+            break
+        stats["requests"] += 1
+        page_items = parse_assaview(body, now, stats)
+        items.extend(page_items)
+        if len(page_items) == 0:
+            break
+    return items
+
+
+def parse_assaview(body: str, now: datetime, stats: dict) -> list[dict]:
+    cards = re.findall(r'<li data-cp-id="(\d+)"[^>]*class="campaign_card[^"]*">(.*?)</li>', body, re.S)
+    items: list[dict] = []
+    for cp_id, card in cards:
+        stats["parsed"] += 1
+        subject_m = re.search(r'class="subject">\s*(.*?)\s*</div>', card, re.S)
+        raw_title = clean_text(subject_m.group(1)) if subject_m else ""
+        if not raw_title:
+            stats["invalid"] += 1
+            continue
+
+        timer_m = re.search(r'data-countdown1="(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})"', card)
+        if not timer_m:
+            stats["invalid"] += 1
+            continue
+        try:
+            close_dt = datetime.strptime(timer_m.group(1), "%Y/%m/%d %H:%M:%S").replace(tzinfo=KST)
+        except ValueError:
+            stats["invalid"] += 1
+            continue
+        close_at = close_dt.isoformat()
+        if is_expired(close_at, now):
+            stats["expired"] += 1
+            continue
+
+        opt_m = re.search(r'class="opt_name ">\s*(.*?)\s*</span>', card, re.S)
+        offer = truncate(clean_text(opt_m.group(1)) if opt_m else "", 90)
+
+        applicants = recruit_count = None
+        got_m = re.search(r"<span>신청</span>\s*<b>(\d+)</b>\s*<span>/</span>\s*<span>(\d+)명</span>", card, re.S)
+        if got_m:
+            applicants = to_int(got_m.group(1))
+            recruit_count = to_int(got_m.group(2))
+
+        kind_m = re.search(r'class="rs_cp_type_chip">([^<]*)<', card)
+        kind = clean_text(kind_m.group(1)) if kind_m else ""
+
+        icon_m = re.search(r'src="([^"]+)" class="review_type_icon">', card)
+        channel_values = []
+        if icon_m:
+            stem = icon_m.group(1).rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            channel_values.append(ASSAVIEW_ICON_TO_CHANNEL.get(stem, ""))
+
+        region, district, title, _ = parse_bracket_region(raw_title)
+        type_key = ASSAVIEW_KIND_TO_TYPE.get(kind)
+        if type_key is None:
+            type_key = infer_type_from_text(f"{kind} {title}")
+
+        item = {
+            "id": f"assaview-{cp_id}",
+            "source": "assaview",
+            "sourceName": SOURCE_NAMES["assaview"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(title, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "exact",
+            "url": f"{ASSAVIEW_ORIGIN}/campaign.php?cp_id={cp_id}",
+        }
+        items.append(
+            apply_common_fields(
+                item,
+                applicants=applicants,
+                recruit_count=recruit_count,
+                reward_text=offer,
+                channel=channel_values,
+            )
+        )
+    return items
+
+
+# ── 소스 7: 오마이블로그 (공개 JSON API, 20건/페이지) ──────
+# robots.txt: /api/ 금지 없음, Allow: /
+
+OHMYBLOG_ROBOTS = "https://www.ohmyblog.co.kr/robots.txt"
+OHMYBLOG_LIST_URL = "https://www.ohmyblog.co.kr/api/web/campaign/new"
+OHMYBLOG_ORIGIN = "https://www.ohmyblog.co.kr"
+
+
+def _ohmyblog_region(app_company: str, com_company: str, title: str = "") -> tuple[str, str]:
+    """'[화성] 이지에스테틱' + '(경기)이지에스테틱' → ('경기', '화성')."""
+    bracket = ""
+    district = ""
+    bm = re.match(r"^\s*\[([^\]]+)\]\s*", app_company or "")
+    if bm:
+        bracket = bm.group(1).strip()
+    elif re.match(r"^\s*\[([^\]]+)\]\s*", title or ""):
+        bracket = re.match(r"^\s*\[([^\]]+)\]\s*", title).group(1).strip()
+    paren = ""
+    pm = re.match(r"^\s*\(([^)]+)\)\s*", com_company or "")
+    if pm:
+        paren = pm.group(1).strip()
+
+    region = ""
+    if bracket:
+        if bracket == "전국":
+            return "전국", ""
+        parts = [p for p in re.split(r"[/\s]+", bracket) if p]
+        first = parts[0] if parts else ""
+        if first in SIDO or first in SIDO_ALIASES or first.startswith("전남광주"):
+            region = normalize_region(first, parts[1] if len(parts) > 1 else "")
+            # "[서울/경기/인천]" 처럼 여러 시·도를 묶은 경우에는 구·군을 붙이지 않는다.
+            rest = parts[1:]
+            if len(rest) == 1 and not (rest[0] in SIDO or rest[0] in SIDO_ALIASES):
+                district = rest[0]
+        elif first in CITY_TO_SIDO:
+            region = CITY_TO_SIDO[first]
+            district = first
+        elif first in ("충청", "전라", "경상"):
+            region = normalize_region(first, parts[1] if len(parts) > 1 else "")
+            district = parts[1] if len(parts) > 1 else ""
+        else:
+            # '강남', '노원', '서면'처럼 구·동만 적힌 경우
+            district = bracket
+
+    if not region and paren:
+        if paren in SIDO or paren in SIDO_ALIASES or paren.startswith("전남광주"):
+            region = normalize_region(paren, district.split(" ")[0] if district else "")
+        elif paren in CITY_TO_SIDO:
+            region = CITY_TO_SIDO[paren]
+        elif paren in ("충청", "전라", "경상"):
+            probe = district.split(" ")[0] if district else ""
+            region = normalize_region(paren, probe)
+            if region == "전국" and paren == "충청":
+                region = "충남"
+            elif region == "전국" and paren == "전라":
+                region = "전남"
+
+    if not region and district:
+        head = district.split(" ")[0]
+        if head in CITY_TO_SIDO:
+            region = CITY_TO_SIDO[head]
+        elif head in SIDO:
+            region = head
+
+    if region == "전국":
+        district = ""
+    if district == region or district.startswith(region + " "):
+        district = district[len(region):].strip()
+    return region or "전국", district
+
+
+def collect_ohmyblog(now: datetime, stats: dict) -> list[dict]:
+    robots_allows(OHMYBLOG_ROBOTS, OHMYBLOG_LIST_URL)
+    items: list[dict] = []
+    for page in range(1, OHMYBLOG_MAX_PAGES + 1):
+        url = f"{OHMYBLOG_LIST_URL}?page={page}"
+        try:
+            body = http_get(url, accept="application/json")
+        except FetchError as error:
+            stats["requests"] += 1
+            if page == 1:
+                raise
+            stats["note"] = f"{page}페이지 건너뜀({error})"
+            break
+        stats["requests"] += 1
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as error:
+            if page == 1:
+                raise FetchError("목록 JSON을 읽지 못함") from error
+            stats["note"] = f"{page}페이지 JSON 오류"
+            break
+        page_items = parse_ohmyblog(payload, now, stats)
+        items.extend(page_items)
+        data = payload.get("data") or {}
+        total_pages = to_int(data.get("totalPages")) or 1
+        if page >= total_pages or not (data.get("campaigns") or []):
+            break
+    return items
+
+
+def parse_ohmyblog(payload: dict, now: datetime, stats: dict) -> list[dict]:
+    data = payload.get("data") or {}
+    rows = data.get("campaigns") or []
+    items: list[dict] = []
+    for row in rows:
+        stats["parsed"] += 1
+        app_seq = str(row.get("app_seq") or "").strip()
+        title = clean_text(row.get("app_title"))
+        end_date = str(row.get("app_recruitEndDate") or "").strip()
+        if not app_seq or not title or not re.match(r"^\d{4}-\d{2}-\d{2}$", end_date):
+            stats["invalid"] += 1
+            continue
+        close_at = f"{end_date}T23:59:59+09:00"
+        if is_expired(close_at, now):
+            stats["expired"] += 1
+            continue
+
+        app_company = clean_text(row.get("app_companyName"))
+        com_company = clean_text(row.get("com_companyName"))
+        # 제목이 회사명에 들어 있으면 회사명을 앞에 붙여 구분된다.
+        company_name = re.sub(r"^\s*\[[^\]]+\]\s*", "", app_company).strip()
+        company_name = re.sub(r"\s*\(블로그\)\s*$", "", company_name).strip()
+        if company_name and company_name != title and title not in company_name and len(title) <= 12:
+            display_title = f"{company_name} {title}"
+        else:
+            display_title = title
+
+        offer = truncate(clean_text(row.get("supplyItem")), 90)
+        region, district = _ohmyblog_region(app_company, com_company, title)
+
+        kind_text = clean_text(row.get("app_type_text"))
+        if "방문" in kind_text:
+            type_key = "visit"
+        elif "제품" in kind_text or "배송" in kind_text:
+            type_key = "delivery"
+        elif "기자단" in kind_text:
+            type_key = "reporter"
+        else:
+            type_key = infer_type_from_text(f"{kind_text} {display_title}")
+
+        content_type = str(row.get("content_type") or "").strip().upper()
+        channel_values = []
+        if content_type in ("NAVERBLOGPOST", "NAVER_BLOG_POST"):
+            channel_values.append("blog")
+        elif content_type == "INSTAGRAM":
+            channel_values.append("instagram")
+        elif content_type == "YOUTUBE":
+            channel_values.append("youtube")
+        elif content_type == "TIKTOK":
+            channel_values.append("tiktok")
+
+        item = {
+            "id": f"ohmyblog-{app_seq}",
+            "source": "ohmyblog",
+            "sourceName": SOURCE_NAMES["ohmyblog"],
+            "type": type_key,
+            "region": region,
+            "district": district,
+            "title": truncate(display_title, 80),
+            "offer": offer,
+            "closeAt": close_at,
+            "closePrecision": "day",
+            "url": f"{OHMYBLOG_ORIGIN}/user/productDetail?app_seq={app_seq}",
+        }
+        items.append(
+            apply_common_fields(
+                item,
+                applicants=None,
+                recruit_count=to_int(row.get("app_recruitCount")),
+                reward_text=offer,
+                channel=channel_values,
+            )
         )
     return items
 
@@ -696,6 +1364,12 @@ SOURCES = [
      "robots": RINGBLE_ROBOTS, "url": RINGBLE_LIST_URL},
     {"key": "odiya", "name": SOURCE_NAMES["odiya"], "collect": collect_odiya,
      "robots": ODIYA_ROBOTS, "url": ODIYA_RSS_URL},
+    {"key": "keyplat", "name": SOURCE_NAMES["keyplat"], "collect": collect_keyplat,
+     "robots": KEYPLAT_ROBOTS, "url": KEYPLAT_LIST_URL},
+    {"key": "assaview", "name": SOURCE_NAMES["assaview"], "collect": collect_assaview,
+     "robots": ASSAVIEW_ROBOTS, "url": ASSAVIEW_LIST_URL},
+    {"key": "ohmyblog", "name": SOURCE_NAMES["ohmyblog"], "collect": collect_ohmyblog,
+     "robots": OHMYBLOG_ROBOTS, "url": OHMYBLOG_LIST_URL},
 ]
 
 
@@ -784,7 +1458,7 @@ def run(now: datetime | None = None) -> dict:
     items.sort(key=lambda it: (it["closeAt"], it["source"], it["id"]))
 
     feed = {
-        "schema": 1,
+        "schema": 2,
         "title": "0원 체험레이더 체험단 피드",
         "generatedAt": now.astimezone(KST).replace(microsecond=0).isoformat(),
         "count": len(items),
