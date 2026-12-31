@@ -1,0 +1,42 @@
+name: 체험단 피드 자동 수집
+
+on:
+  schedule:
+    # 매일 19:00 UTC = 한국시간 04:00
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trial-radar-feed-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 공개 목록 메타데이터 수집
+        run: python3 collector.py
+
+      - name: data/trials.json 변경 시 자동 커밋 & 푸시
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/trials.json
+          if git diff --cached --quiet; then
+            echo "변경 없음 — 커밋을 건너뛰어요"
+          else
+            git commit -m "chore: auto collect $(TZ=Asia/Seoul date +%Y-%m-%d_%H:%M)"
+            git push
+          fi
